@@ -17,6 +17,8 @@ import math
 import re
 import shutil
 import sys
+import time
+import urllib.error
 import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
@@ -28,6 +30,7 @@ REPO = Path(__file__).resolve().parent.parent
 DEFAULT_SOURCE = "s3://overturemaps-us-west-2/release/{release}/theme=places/type=place/*.parquet"
 STAC_URL = "https://stac.overturemaps.org/catalog.json"
 RELEASE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(-[a-z]+)?\.\d+$")
+USER_AGENT = "bakery-quest-data-catalog-builder/1.0 (+https://github.com/gregwilson42/bakery-quest-data)"
 TILE_GZ_WARN = 400_000  # warn if a single tile compresses past this many bytes
 
 
@@ -51,11 +54,26 @@ def load_json(path: Path) -> dict:
 
 
 def latest_release() -> str:
-    try:
-        with urllib.request.urlopen(STAC_URL, timeout=30) as r:
-            rel = json.load(r).get("latest")
-    except Exception as e:  # network, JSON, anything
-        fail(f"could not read the latest release from {STAC_URL}: {e}\n       Pass --release YYYY-MM-DD.N explicitly.")
+    # GitHub's shared runner IPs get rate-limited (HTTP 429), so identify ourselves and back off politely.
+    req = urllib.request.Request(STAC_URL, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    delays = [5, 15, 45]
+    for attempt in range(len(delays) + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                rel = json.load(r).get("latest")
+            break
+        except Exception as e:  # network, JSON, anything
+            retryable = isinstance(e, urllib.error.URLError) and not (
+                isinstance(e, urllib.error.HTTPError) and e.code != 429 and e.code < 500
+            )
+            if not retryable or attempt == len(delays):
+                fail(f"could not read the latest release from {STAC_URL}: {e}\n       Pass --release YYYY-MM-DD.N explicitly.")
+            wait = delays[attempt]
+            retry_after = e.headers.get("Retry-After") if isinstance(e, urllib.error.HTTPError) and e.headers else None
+            if retry_after and retry_after.strip().isdigit():
+                wait = min(max(int(retry_after.strip()), wait), 120)
+            print(f"STAC lookup failed ({e}); retrying in {wait}s ({attempt + 1}/{len(delays)})", file=sys.stderr)
+            time.sleep(wait)
     if not isinstance(rel, str) or not RELEASE_RE.match(rel):
         fail(f"unexpected 'latest' value in the STAC catalog: {rel!r}")
     return rel
