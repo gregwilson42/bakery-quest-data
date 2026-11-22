@@ -1,0 +1,14 @@
+{
+  "_note": "Ids verified on 2026-11-21 with `python scripts/build_catalog.py discover` against chicago and minneapolis-st-paul (Overture `taxonomy` + `basic_category`). Eight categories: bakery, brewery, distillery, beer_garden, cafe, sandwich_shop, bar, restaurant (distillery, beer_garden, sandwich_shop and bar added 2026-11-21). brewpub and taproom did not appear in either region's data; they are kept as harmless fallbacks. bar matches basic_category bar (sports, cocktail, wine, dive, irish pub, beer bar, hookah, speakeasy, etc.) plus lounge; lounge's basic_category also covers a few airport_lounge places. sandwich_shop includes delis, bagel shops and cheesesteak places. winery is deliberately not included. A place matches a category if ANY listed id equals its taxonomy.primary, its basic_category, or appears in taxonomy.hierarchy. The first category in `order` that matches wins, so specific types go before bar and restaurant.",
+  "order": ["bakery", "brewery", "distillery", "beer_garden", "cafe", "sandwich_shop", "bar", "restaurant"],
+  "match": {
+    "bakery": ["bakery", "donut_shop", "cupcake_shop", "pretzel_shop"],
+    "brewery": ["brewery", "brewpub", "taproom"],
+    "distillery": ["distillery"],
+    "beer_garden": ["beer_garden"],
+    "cafe": ["cafe", "coffee_shop", "coffee_roastery", "tea_room"],
+    "sandwich_shop": ["sandwich_shop", "delicatessen", "bagel_shop", "cheesesteak_restaurant"],
+    "bar": ["bar", "pub", "beer_bar", "cocktail_bar", "wine_bar", "sports_bar", "dive_bar", "irish_pub", "speakeasy", "lounge"],
+    "restaurant": ["restaurant"]
+  }
+}

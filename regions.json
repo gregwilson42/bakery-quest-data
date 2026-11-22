@@ -1,0 +1,49 @@
+{
+  "_note": "Bounding boxes are [west, south, east, north] in degrees. They are rough first estimates: check the printed counts and plot them before trusting the edges. Only places INSIDE a box are exported, so the box edge is where coverage ends.",
+  "settings": {
+    "tileDeg": 0.0625,
+    "minConfidence": 0.5
+  },
+  "regions": [
+    {
+      "id": "minneapolis-st-paul",
+      "name": "Minneapolis and St. Paul, MN",
+      "bbox": [
+        -93.5,
+        44.8,
+        -92.9,
+        45.1
+      ]
+    },
+    {
+      "id": "tampa",
+      "name": "Tampa, FL",
+      "bbox": [
+        -82.62,
+        27.8,
+        -82.28,
+        28.12
+      ]
+    },
+    {
+      "id": "st-petersburg",
+      "name": "St. Petersburg, FL",
+      "bbox": [
+        -82.8,
+        27.62,
+        -82.6,
+        27.92
+      ]
+    },
+    {
+      "id": "chicago",
+      "name": "Chicago, IL",
+      "bbox": [
+        -87.95,
+        41.63,
+        -87.5,
+        42.07
+      ]
+    }
+  ]
+}

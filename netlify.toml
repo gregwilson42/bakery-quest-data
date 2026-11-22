@@ -1,0 +1,17 @@
+# Static data site: no build step. Netlify publishes ./site as-is on every push.
+[build]
+  publish = "site"
+
+# Released tiles never change (the release id is in the URL), so browsers may keep them for a year.
+[[headers]]
+  for = "/catalog/releases/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+    Access-Control-Allow-Origin = "*"
+
+# The manifest is the only mutable file. Short browser TTL, plus serve-stale so a slow network never blocks a search.
+[[headers]]
+  for = "/catalog/manifest.json"
+  [headers.values]
+    Cache-Control = "public, max-age=300, stale-while-revalidate=86400"
+    Access-Control-Allow-Origin = "*"
