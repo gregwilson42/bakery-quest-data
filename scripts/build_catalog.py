@@ -5,7 +5,8 @@
   python scripts/build_catalog.py build                       # latest Overture release -> site/catalog/
 
 Reads Overture GeoParquet in place with DuckDB (no full download), keeps only the configured regions
-and categories, writes one small JSON file per map tile plus a manifest. Safe to run repeatedly:
+and categories, drops places that have probably closed (scripts/freshness.py: OpenStreetMap + website
+checks), writes one small JSON file per map tile plus a manifest. Safe to run repeatedly:
 if the manifest already names the latest release, it exits without touching anything.
 """
 from __future__ import annotations
@@ -25,6 +26,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import duckdb
+
+import freshness
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_SOURCE = "s3://overturemaps-us-west-2/release/{release}/theme=places/type=place/*.parquet"
@@ -181,10 +184,11 @@ def slim(row: tuple) -> dict:
     return place
 
 
-def attribution() -> dict:
+def attribution(with_osm: bool) -> dict:
+    osm = " Closed places are filtered using OpenStreetMap data © OpenStreetMap contributors (ODbL)." if with_osm else ""
     return {
         "text": "Places data © Overture Maps Foundation (sources include Meta, Microsoft, Foursquare and others, "
-        "under CDLA-Permissive-2.0, Apache-2.0 and CC0-1.0).",
+        "under CDLA-Permissive-2.0, Apache-2.0 and CC0-1.0)." + osm,
         "url": "https://overturemaps.org/attribution",
     }
 
@@ -218,23 +222,58 @@ def cmd_build(args) -> None:
     cols = read_columns(con, source)
     sql = place_query(cols, source, rules, with_conf_filter=True)
 
+    checks_dir = Path(args.checks_dir)
+    web_cache = freshness.WebCache(None if args.no_web_check else checks_dir / "websites.json")
+
+    def web_check(jobs):
+        return freshness.check_websites(jobs, web_cache, args.web_workers)
+
     seen: dict[str, dict] = {}
+    handled: set[str] = set()  # every id already exported or dropped (regions can overlap)
     region_meta = []
     totals: Counter = Counter()
+    rule_totals: Counter = Counter()
+    dropped_all: list[dict] = []
+    osm_ok: dict[str, bool] = {}
     for r in regions:
         w, s, e, n = r["bbox"]
         params = [w, e, s, n] + ([min_conf] if "confidence" in cols else [])
         rows = con.execute(sql, params).fetchall()
-        by_cat: Counter = Counter()
+        fresh = []
         for row in rows:
-            if row[0] in seen:  # a place inside two overlapping regions is exported once
+            if row[0] in handled:  # a place inside two overlapping regions is checked and exported once
                 continue
-            seen[row[0]] = slim(row)
-            by_cat[row[9]] += 1
+            handled.add(row[0])
+            fresh.append(slim(row))
+
+        osm = None
+        if not args.no_osm_check:
+            print(f"  {r['name']}: fetching OpenStreetMap...")
+            osm = freshness.fetch_osm(r["bbox"], REPO / ".cache" / "osm", log=print)
+            if osm is None:
+                print(f"  WARNING: OpenStreetMap unavailable for {r['id']}; its OSM checks are skipped this build.")
+        osm_ok[r["id"]] = osm is not None
+        kept, dropped, rules_hit = freshness.apply(fresh, osm, None if args.no_web_check else web_check)
+        if args.report_only:  # list what would go, but keep everything (marked unconfirmed)
+            kept += [dict(d["place"], f=0) for d in dropped]
+        for p in kept:
+            seen[p["i"]] = p
+        dropped_all += dropped
+        rule_totals.update(rules_hit)
+
+        by_cat: Counter = Counter(p["c"] for p in kept)
         totals.update(by_cat)
         region_meta.append({"id": r["id"], "name": r["name"], "bbox": r["bbox"], "count": sum(by_cat.values())})
         detail = ", ".join(f"{c} {by_cat.get(c, 0)}" for c in rules["order"])
-        print(f"  {r['name']:<34} {sum(by_cat.values()):>7} places  ({detail})")
+        gone = ", ".join(f"{k} {v}" for k, v in sorted(rules_hit.items()) if k in freshness.DROP_RULES) or "none"
+        verb = "would drop (report only)" if args.report_only else "dropped as probably closed"
+        print(f"  {r['name']:<34} {sum(by_cat.values()):>7} places  ({detail})\n"
+              f"  {'':<34} {verb}: {len(dropped)} ({gone})")
+
+    web_cache.save({freshness.WebCache.key(freshness.normalize_url(p["w"]), p["n"])
+                    for p in list(seen.values()) + [d["place"] for d in dropped_all]
+                    if freshness.normalize_url(p.get("w"))})
+    freshness.write_report(checks_dir / "dropped.csv", dropped_all)
 
     empty = [c for c in rules["order"] if totals.get(c, 0) == 0]
     if empty and not args.allow_empty_category:
@@ -276,7 +315,14 @@ def cmd_build(args) -> None:
         "tileDeg": deg,
         "tilePath": "releases/{release}/t/{tx}_{ty}.json",
         "categories": rules["order"],
-        "attribution": attribution(),
+        "attribution": attribution(any(osm_ok.values())),
+        "checks": {
+            "osm": osm_ok,
+            "web": not args.no_web_check,
+            "reportOnly": bool(args.report_only),
+            "dropped": {k: v for k, v in sorted(rule_totals.items()) if k in freshness.DROP_RULES},
+            "kept": {k: v for k, v in sorted(rule_totals.items()) if k not in freshness.DROP_RULES},
+        },
         "regions": region_meta,
         "tiles": {k: len(v) for k, v in sorted(tiles.items())},
     }
@@ -297,6 +343,8 @@ def cmd_build(args) -> None:
     if big[1][1] > TILE_GZ_WARN:
         print(f"WARNING: the largest tile is over {TILE_GZ_WARN/1e3:.0f} KB gzipped. Lower tileDeg in regions.json.")
     print(f"Manifest: {manifest_path}  (previous release kept: {previous})")
+    verb = "Would drop" if args.report_only else "Dropped"
+    print(f"{verb} as probably closed: {len(dropped_all)} (list: {checks_dir / 'dropped.csv'})")
 
 
 def cmd_discover(args) -> None:
@@ -346,6 +394,12 @@ def main() -> None:
     b.add_argument("--min-confidence", type=float)
     b.add_argument("--force", action="store_true", help="rebuild even if this release is already published")
     b.add_argument("--allow-empty-category", action="store_true")
+    b.add_argument("--no-osm-check", action="store_true", help="skip the OpenStreetMap closure checks")
+    b.add_argument("--no-web-check", action="store_true", help="skip checking place websites")
+    b.add_argument("--web-workers", type=int, default=24, help="websites checked in parallel (default 24)")
+    b.add_argument("--report-only", action="store_true",
+                   help="run the closure checks and write dropped.csv, but keep every place in the tiles")
+    b.add_argument("--checks-dir", default=str(REPO / "checks"), help="website cache and dropped.csv go here")
     b.set_defaults(fn=cmd_build)
 
     d = sub.add_parser("discover", help="list the taxonomy ids present in a region")

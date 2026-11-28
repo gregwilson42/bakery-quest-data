@@ -4,3 +4,5 @@ __pycache__/
 fixture/
 .DS_Store
 .idea/
+.cache/
+*.iml
