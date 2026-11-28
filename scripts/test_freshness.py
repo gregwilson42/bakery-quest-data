@@ -96,6 +96,14 @@ class Rules(unittest.TestCase):
         _, dropped, _ = f.apply(two, osm, None)
         self.assertEqual(dropped, [])
 
+    def test_moved_is_overruled_by_a_live_website(self):
+        osm = f.parse_osm({"elements": [osm_el(1, 44.905, -93.308, amenity="cafe", name="Zephyr Roasters")]})
+        p = place("z", "Zephyr Roasters", 44.95, -93.30, w="https://zephyr.example")
+        kept, dropped, _ = f.apply([p], osm, fake_web({"https://zephyr.example": f.WebResult("live", "names the place")}))
+        self.assertEqual((len(dropped), kept[0]["f"]), (0, 1))
+        kept, dropped, _ = f.apply([dict(p)], osm, fake_web({"https://zephyr.example": f.WebResult("unknown", "403")}))
+        self.assertEqual(dropped[0]["rule"], "osm_moved")
+
     def test_shared_spot_needs_a_confidence_gap(self):
         a = place("a", "Ostrich Diner", 44.80, -93.10, q=0.6, a="12 Main St, X")
         b = place("b", "Bluebird Grill", 44.8001, -93.1001, q=0.95, a="12 Main St, X")
@@ -110,7 +118,8 @@ class Rules(unittest.TestCase):
 class Names(unittest.TestCase):
     def test_matches(self):
         for a, b in [("Cafe Ceres", "Café Cerés"), ("Breadsmith", "Breadsmith Bakery"), ("Bushel & Peck", "Bushel and Peck"),
-                     ("Spyhouse Coffee Shop", "Spyhouse"), ("Penny's Coffee", "Pennys")]:
+                     ("Spyhouse Coffee Shop", "Spyhouse"), ("Penny's Coffee", "Pennys"),
+                     ("Famous Dave's Bar-B-Que", "Famous Daves")]:
             self.assertTrue(f.names_match(a, b), (a, b))
 
     def test_non_matches(self):
@@ -131,7 +140,7 @@ class Pages(unittest.TestCase):
         self.assertEqual(self.page("Joe's Bagels", "<title>This domain is for sale!</title>" + "<p>buy now</p>"), "dead")
         self.assertEqual(self.page("Joe's Bagels", "<p>After 12 years we have closed. Thank you!</p>"), "dead")
         forum = "<title>Gadget Forum</title>" + "<p>phone monitoring tips for parents and more talk</p>" * 20
-        self.assertEqual(self.page("Joe's Bagels", forum), "dead")
+        self.assertEqual(self.page("Joe's Bagels", forum), "unknown")  # portals and wrong links aren't closures
 
     def test_script_only_site_is_unknown(self):
         self.assertEqual(self.page("Joe's Bagels", "<html><body><div id=root></div><script>x()</script></body></html>"), "unknown")
@@ -153,6 +162,19 @@ class Cache(unittest.TestCase):
             self.assertIsNone(c.get("https://b.example", "B Cafe"))  # expired
             c.save({f.WebCache.key("https://a.example", "A Cafe")})
             self.assertEqual(len(json.loads(path.read_text())), 1)
+
+    def test_old_rule_verdicts_are_rechecked(self):
+        c = f.WebCache(None)
+        today = f.date.today().isoformat()
+        c.data[f.WebCache.key("https://a.example", "A")] = {"s": "dead", "why": "HTTP 404", "at": today}  # no "v"
+        c.data[f.WebCache.key("https://b.example", "B")] = {"s": "live", "why": "ok", "at": today}
+        self.assertIsNone(c.get("https://a.example", "A"))
+        self.assertEqual(c.get("https://b.example", "B").state, "live")
+
+
+class Redirects(unittest.TestCase):
+    def test_308_is_followed(self):
+        self.assertTrue(hasattr(f._NoAuthRedirect, "http_error_308"))
 
 
 if __name__ == "__main__":
