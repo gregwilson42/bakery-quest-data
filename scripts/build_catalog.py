@@ -7,7 +7,8 @@
 Reads Overture GeoParquet in place with DuckDB (no full download), keeps only the configured regions
 and categories, drops places that have probably closed (scripts/freshness.py: OpenStreetMap + website
 checks), writes one small JSON file per map tile plus a manifest. Safe to run repeatedly:
-if the manifest already names the latest release, it exits without touching anything.
+if the manifest was already built from the latest Overture release, it exits without touching anything.
+Each build is published under its own release id (<overture release>-b<build>), so cached tiles never go stale.
 """
 from __future__ import annotations
 
@@ -212,12 +213,18 @@ def cmd_build(args) -> None:
     manifest_path = cat_dir / "manifest.json"
     old = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
 
-    release, source = resolve_source(args)
-    if old.get("release") == release and not args.force:
-        print(f"Catalog already at {release}; nothing to do. (--force to rebuild)")
+    overture, source = resolve_source(args)
+    old_overture = old.get("overture", old.get("release"))  # manifests before builds had no "overture" field
+    if old_overture == overture and not args.force:
+        print(f"Catalog already built from {overture}; nothing to do. (--force to rebuild)")
         return
+    # Tiles are cached forever per release id, so every build gets a new id: "<overture>-b<build>".
+    # The first build of an Overture release is b1; each rebuild (--force) of the same release adds one.
+    build = (int(old.get("build", 1)) + 1) if old_overture == overture else 1
+    release = f"{overture}-b{build}"
 
-    print(f"Release {release}\nSource  {source}\nTiles   {deg} degrees, min confidence {min_conf}\n")
+    print(f"Release {release} (Overture {overture}, build {build})\nSource  {source}\n"
+          f"Tiles   {deg} degrees, min confidence {min_conf}\n")
     con = connect(source)
     cols = read_columns(con, source)
     sql = place_query(cols, source, rules, with_conf_filter=True)
@@ -310,6 +317,8 @@ def cmd_build(args) -> None:
     manifest = {
         "schema": 1,
         "release": release,
+        "overture": overture,
+        "build": build,
         "previous": previous,
         "generatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "tileDeg": deg,
@@ -392,7 +401,8 @@ def main() -> None:
     b.add_argument("--out", default=str(REPO / "site"))
     b.add_argument("--only", action="append", help="build only this region id (repeatable)")
     b.add_argument("--min-confidence", type=float)
-    b.add_argument("--force", action="store_true", help="rebuild even if this release is already published")
+    b.add_argument("--force", action="store_true",
+                   help="rebuild even if this Overture release is already published (as the next build number)")
     b.add_argument("--allow-empty-category", action="store_true")
     b.add_argument("--no-osm-check", action="store_true", help="skip the OpenStreetMap closure checks")
     b.add_argument("--no-web-check", action="store_true", help="skip checking place websites")

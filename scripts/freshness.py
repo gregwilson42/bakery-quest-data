@@ -16,10 +16,10 @@ Rules, in order (the first that applies wins):
   osm_replaced OSM has a different, open place within REPLACED_M and nothing else nearly as close:
                the shop has a new tenant                                    -> drop
   osm_moved    the name is unique in the region in both sources, and OSM has it 150 m .. MOVED_KM away
-               (and not here)                                               -> drop
+               (and not here), unless its website still names it            -> drop
   shared_spot  two places of the same category share a street address, neither is in OSM: the one with
                the lower confidence is probably the previous tenant         -> drop it
-  web_dead     the website is gone, parked, or no longer names the place   -> drop
+  web_dead     the domain is gone, the home page 404s, the page is parked or says closed -> drop
   web_live     the website responds and still names the place              -> keep, f=1
   unconfirmed  nothing either way                                           -> keep, f=0
 
@@ -70,6 +70,7 @@ LIFECYCLE = "disused|was|closed|abandoned|demolished|razed|removed|not"
 
 WEB_TTL_DAYS = 30      # re-check a website after this long
 WEB_UNKNOWN_TTL_DAYS = 7
+CACHE_VERSION = 2      # bump when the website rules change, so old "dead"/"unknown" verdicts are re-checked
 WEB_TIMEOUT = 12
 WEB_MAX_BYTES = 600_000
 WEB_PER_HOST = 2       # concurrent requests to one host (chains share a domain)
@@ -111,9 +112,14 @@ def norm_name(s: str | None) -> str:
 
 def key_tokens(s: str | None) -> list[str]:
     """Distinctive words of a name. Falls back to all words when every word is generic ("The Bakery")."""
-    words = norm_name(s).split()
+    words = [_singular(w) for w in norm_name(s).split()]
     keep = [w for w in words if w not in GENERIC and len(w) > 1]
     return keep or words
+
+
+def _singular(w: str) -> str:
+    """"mathers" -> "mather", so "Mather Cafe" matches "Mather's More Than a Cafe"."""
+    return w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w
 
 
 def name_score(a: str | None, b: str | None) -> float:
@@ -274,7 +280,8 @@ def classify_page(name: str, url: str, final_url: str, raw: bytes, ctype: str) -
         return WebResult("live", "names the place")
     if len(norm_name(text)) < 300:
         return WebResult("unknown", "page has almost no text (script-only site?)")
-    return WebResult("dead", "page no longer names the place")
+    # A page that doesn't name the place is often a portal, a parent company or a wrong link, not a closure.
+    return WebResult("unknown", "page doesn't name the place")
 
 
 def normalize_url(u: str | None) -> str | None:
@@ -290,7 +297,14 @@ def normalize_url(u: str | None) -> str | None:
 
 
 class _NoAuthRedirect(urllib.request.HTTPRedirectHandler):
+    """Follows 308 too (urllib only learned it in Python 3.11)."""
+
     max_redirections = 6
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return super().redirect_request(req, fp, 307 if code == 308 else code, msg, headers, newurl)
+
+    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302
 
 
 def check_website(name: str, url: str) -> WebResult:
@@ -324,7 +338,12 @@ def check_website(name: str, url: str) -> WebResult:
                 return classify_page(name, url, final, raw, r.headers.get("Content-Type", ""))
         except urllib.error.HTTPError as e:
             if e.code in (404, 410):
-                return WebResult("dead", f"HTTP {e.code}")
+                parts = urllib.parse.urlparse(u)
+                if parts.path in ("", "/") and not parts.query:
+                    return WebResult("dead", f"HTTP {e.code}")
+                # A missing deep link (a location page, a page on a portal) says little: ask the home page.
+                home = check_website(name, f"{parts.scheme}://{parts.netloc}/")
+                return WebResult(home.state, f"deep link {e.code}; home page: {home.why}")
             last = f"HTTP {e.code}"
             if e.code in (401, 403, 429) or e.code >= 500:
                 return WebResult("unknown", last)
@@ -357,6 +376,8 @@ class WebCache:
         hit = self.data.get(self.key(url, name))
         if not hit:
             return None
+        if hit.get("v") != CACHE_VERSION and hit["s"] != "live":
+            return None  # verdict from older rules: check again
         ttl = WEB_UNKNOWN_TTL_DAYS if hit["s"] == "unknown" else WEB_TTL_DAYS
         try:
             age = (date.today() - date.fromisoformat(hit["at"])).days
@@ -365,7 +386,7 @@ class WebCache:
         return WebResult(hit["s"], hit.get("why", ""), hit["at"]) if age < ttl else None
 
     def put(self, url: str, name: str, r: WebResult) -> None:
-        self.data[self.key(url, name)] = {"s": r.state, "why": r.why, "at": r.at}
+        self.data[self.key(url, name)] = {"s": r.state, "why": r.why, "at": r.at, "v": CACHE_VERSION}
 
     def save(self, used: set[str]) -> None:
         if not self.path:
@@ -453,6 +474,7 @@ def apply(places: list[dict], osm: list[dict] | None, web_check, log=print) -> t
        Returns (kept places with "f" set, dropped [{place, rule, why}], rule counts)."""
     stats: Counter = Counter()
     verdict: dict[str, tuple[str, str]] = {}  # place id -> (rule, detail)
+    moved: dict[str, str] = {}  # place id -> detail; decided after the website check
 
     if osm is not None:
         grid = Grid(osm, lng=lambda o: o["lng"])
@@ -500,12 +522,13 @@ def apply(places: list[dict], osm: list[dict] | None, web_check, log=print) -> t
             o = same[0]
             d = meters(p["y"], p["x"], o["lat"], o["lng"])
             if MOVED_MIN_M <= d <= MOVED_KM * 1000:
-                verdict[p["i"]] = ("osm_moved", f"OSM has it {d / 1000:.1f} km away ({o['osm']})")
+                # Tentative: OSM often maps only one branch of a small chain, so a live website overrules this.
+                moved[p["i"]] = f"OSM has it {d / 1000:.1f} km away ({o['osm']})"
 
         groups: dict[tuple, list[dict]] = defaultdict(list)  # shared spot: previous tenant at the same address
         for p in places:
             ak = address_key(p.get("a"))
-            if ak and p["i"] not in verdict:
+            if ak and p["i"] not in verdict and p["i"] not in moved:
                 groups[(ak, p["c"])].append(p)
         for grp in groups.values():
             if len(grp) != 2:  # three or more is a food hall or a mall: leave those alone
@@ -532,6 +555,8 @@ def apply(places: list[dict], osm: list[dict] | None, web_check, log=print) -> t
                 verdict[p["i"]] = ("web_dead", r.why)
             elif r and r.state == "live":
                 verdict[p["i"]] = ("web_live", r.why)
+    for pid, why in moved.items():
+        verdict.setdefault(pid, ("osm_moved", why))
 
     kept, dropped = [], []
     for p in places:

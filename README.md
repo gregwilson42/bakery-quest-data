@@ -22,7 +22,11 @@ python -m unittest scripts/test_freshness.py
 Check the counts per region look plausible and the largest tile is well under ~400 KB gzipped.
 If not, lower `tileDeg` in `regions.json` (0.0625 halves the tile width and height).
 
-Add a region: append to `regions.json` and rerun with `--force` (same release).
+Add a region: append to `regions.json` and rerun with `--force`.
+
+Every build gets its own release id, `<Overture release>-b<build>` (e.g. `2026-11-18.0-b2`): the first build of
+an Overture release is `b1`, and each `--force` rebuild of it adds one. Tiles are cached forever by URL, so
+a rebuild has to publish under a new id for browsers to pick up the changes.
 
 ## Closure checks
 
@@ -30,7 +34,9 @@ Overture keeps listings long after a place closes, so the build checks every pla
 and, for places OSM doesn't have, the place's website (`scripts/freshness.py`; the rules are in its docstring).
 In short, a place is dropped when OSM maps it as closed, OSM has a different place at that exact spot,
 OSM has it somewhere else (moved), a lower-confidence place shares its address with another of the same
-category, or its website is gone, parked, or no longer names it. Each kept place gets `f`:
+category, or its website is gone (the domain doesn't resolve, the home page is a 404, or it's parked or says
+closed). A website that just doesn't mention the place is not counted against it, and a live website saves a
+place that OSM seems to show elsewhere. Each kept place gets `f`:
 2 = confirmed by OSM, 1 = its website still names it, 0 = unconfirmed.
 
 - `checks/dropped.csv` lists every dropped place with the rule and reason. **Skim it after each build**;
@@ -58,7 +64,8 @@ category, or its website is gone, parked, or no longer names it. Each kept place
 
 | field | meaning |
 |---|---|
-| `release`, `previous` | current release and the one before it (both stay deployed) |
+| `release`, `previous` | current release id and the one before it (both stay deployed). Ids look like `2026-11-18.0-b2`; older manifests used the bare Overture release |
+| `overture`, `build` | the Overture release the tiles were built from, and the build number for it |
 | `tileDeg` | tile size in degrees |
 | `tilePath` | `releases/{release}/t/{tx}_{ty}.json` |
 | `regions[]` | `{id, name, bbox:[w,s,e,n], count}`. **Coverage ends at the bbox**, even if a tile extends past it |
